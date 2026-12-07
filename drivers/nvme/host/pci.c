@@ -14,6 +14,7 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/irq_poll.h>
 #include <linux/kstrtox.h>
 #include <linux/memremap.h>
 #include <linux/mm.h>
@@ -338,6 +339,7 @@ struct nvme_dev {
 	unsigned int nr_allocated_queues;
 	unsigned int nr_write_queues;
 	unsigned int nr_poll_queues;
+	bool adaptive_irq_poll;
 	struct nvme_descriptor_pools descriptor_pools[];
 };
 
@@ -366,6 +368,24 @@ static inline struct nvme_dev *to_nvme_dev(struct nvme_ctrl *ctrl)
  * An NVM Express queue.  Each device has at least two (one for admin
  * commands and one for I/O commands).
  */
+/*
+ * Adaptive interrupt polling state, owned by whichever of the interrupt
+ * handler or the poller currently consumes the completion queue.
+ */
+struct nvme_adaptive {
+	struct irq_poll_timer ipt;
+	u64 sample_start;
+	unsigned long last_jiffies;
+	u32 sample_cqes;
+	u32 irq_ns;
+	u16 hold;
+	u8 mode;
+	u8 backoff;
+	u8 poll_samples;
+	u8 empty_polls;
+	bool trial_started;
+};
+
 struct nvme_queue {
 	struct nvme_dev *dev;
 	struct nvme_descriptor_pools descriptor_pools;
@@ -392,6 +412,8 @@ struct nvme_queue {
 #define NVMEQ_ENABLED		0
 #define NVMEQ_SQ_CMB		1
 #define NVMEQ_POLLED		3
+#define NVMEQ_ADAPTIVE		4	/* adaptive irq handler installed */
+	struct nvme_adaptive adaptive;
 	__le32 *dbbuf_sq_db;
 	__le32 *dbbuf_cq_db;
 	__le32 *dbbuf_sq_ei;
@@ -1843,12 +1865,12 @@ static inline void nvme_update_cq_head(struct nvme_queue *nvmeq)
 	}
 }
 
-static inline unsigned int nvme_poll_cq(struct nvme_queue *nvmeq,
-					struct io_comp_batch *iob)
+static inline unsigned int nvme_poll_cq_bounded(struct nvme_queue *nvmeq,
+		struct io_comp_batch *iob, unsigned int budget)
 {
 	unsigned int found = 0;
 
-	while (nvme_cqe_pending(nvmeq)) {
+	while (found < budget && nvme_cqe_pending(nvmeq)) {
 		/*
 		 * load-load control dependency between phase and the rest of
 		 * the cqe requires a full read memory barrier
@@ -1864,6 +1886,12 @@ static inline unsigned int nvme_poll_cq(struct nvme_queue *nvmeq,
 	return found;
 }
 
+static inline unsigned int nvme_poll_cq(struct nvme_queue *nvmeq,
+					struct io_comp_batch *iob)
+{
+	return nvme_poll_cq_bounded(nvmeq, iob, UINT_MAX);
+}
+
 static irqreturn_t nvme_irq(int irq, void *data)
 {
 	struct nvme_queue *nvmeq = data;
@@ -1874,6 +1902,212 @@ static irqreturn_t nvme_irq(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 	return IRQ_NONE;
+}
+
+/*
+ * Adaptive interrupt polling: fast queues get a short polling trial and keep
+ * polling only while it completes faster than interrupts.
+ */
+#define NVME_ADAPTIVE_MIN_PERIOD_NS	(10 * NSEC_PER_USEC)
+#define NVME_ADAPTIVE_MAX_PERIOD_NS	NSEC_PER_MSEC
+#define NVME_ADAPTIVE_DRAIN_PCT		66
+#define NVME_ADAPTIVE_SAMPLE_CQES	32768
+#define NVME_ADAPTIVE_POLL_CQES		8192
+#define NVME_ADAPTIVE_MARGIN_PCT	1
+#define NVME_ADAPTIVE_MAX_BACKOFF	10
+#define NVME_ADAPTIVE_REVALIDATE	64
+#define NVME_ADAPTIVE_BUDGET		64
+#define NVME_ADAPTIVE_MAX_EMPTY		2
+
+enum {
+	NVME_ADAPTIVE_IRQ,
+	NVME_ADAPTIVE_TRIAL,
+	NVME_ADAPTIVE_POLL,
+};
+
+static void nvme_adaptive_reset(struct nvme_adaptive *ad)
+{
+	ad->sample_start = 0;
+	ad->sample_cqes = 0;
+	ad->irq_ns = 0;
+	ad->mode = NVME_ADAPTIVE_IRQ;
+	ad->backoff = 0;
+	ad->hold = 0;
+	ad->poll_samples = 0;
+	ad->empty_polls = 0;
+	ad->trial_started = false;
+}
+
+static void nvme_adaptive_fail(struct nvme_adaptive *ad)
+{
+	ad->mode = NVME_ADAPTIVE_IRQ;
+	ad->hold = 0;
+	if (ad->backoff < NVME_ADAPTIVE_MAX_BACKOFF)
+		ad->backoff++;
+}
+
+static void nvme_adaptive_sample(struct nvme_adaptive *ad, u64 now)
+{
+	u64 ns = div_u64(now - ad->sample_start, ad->sample_cqes);
+
+	switch (ad->mode) {
+	case NVME_ADAPTIVE_IRQ:
+		ad->irq_ns = max_t(u64, ns, 1);
+		if (ns <= NVME_ADAPTIVE_MIN_PERIOD_NS &&
+		    ++ad->hold >= (1U << ad->backoff)) {
+			ad->hold = 0;
+			ad->mode = NVME_ADAPTIVE_TRIAL;
+			ad->trial_started = false;
+		}
+		break;
+	case NVME_ADAPTIVE_TRIAL:
+		/* a trial must poll and beat the interrupt rate by the margin */
+		if (ad->trial_started &&
+		    ns * 100 < (u64)ad->irq_ns * (100 - NVME_ADAPTIVE_MARGIN_PCT)) {
+			ad->mode = NVME_ADAPTIVE_POLL;
+			ad->poll_samples = 0;
+		} else {
+			nvme_adaptive_fail(ad);
+		}
+		break;
+	case NVME_ADAPTIVE_POLL:
+		/* keep polling within the margin; re-measure interrupts at times */
+		if (ns * 100 > (u64)ad->irq_ns * (100 + NVME_ADAPTIVE_MARGIN_PCT)) {
+			nvme_adaptive_fail(ad);
+		} else if (++ad->poll_samples >= NVME_ADAPTIVE_REVALIDATE) {
+			/* polling has proven itself; forgive earlier failures */
+			ad->mode = NVME_ADAPTIVE_IRQ;
+			ad->backoff = 0;
+		}
+		break;
+	}
+}
+
+static void nvme_adaptive_account(struct nvme_adaptive *ad, unsigned int found)
+{
+	unsigned long j = jiffies;
+	u64 now;
+
+	if (!found)
+		return;
+
+	/* a full tick without completions ends the workload; start over */
+	if (!ad->sample_start || time_after(j, ad->last_jiffies + 1)) {
+		ad->sample_start = ktime_get_ns();
+		ad->sample_cqes = 0;
+		ad->mode = NVME_ADAPTIVE_IRQ;
+		ad->hold = 0;
+		ad->backoff = 0;
+	}
+
+	/* read the clock only at sample boundaries */
+	ad->last_jiffies = j;
+	ad->sample_cqes += found;
+	if (ad->sample_cqes < (ad->mode == NVME_ADAPTIVE_IRQ ?
+			       NVME_ADAPTIVE_SAMPLE_CQES :
+			       NVME_ADAPTIVE_POLL_CQES))
+		return;
+
+	now = ktime_get_ns();
+	nvme_adaptive_sample(ad, now);
+	ad->sample_start = now;
+	ad->sample_cqes = 0;
+}
+
+/*
+ * Wait for about two thirds of the outstanding commands to complete, or 0 if
+ * that is too short to poll.
+ */
+static u32 nvme_adaptive_period(struct nvme_queue *nvmeq)
+{
+	/* a stale tail, or a head moved by a timeout drain, skews one period */
+	int outstanding = data_race(nvmeq->sq_tail) - data_race(nvmeq->cq_head);
+	u64 period;
+
+	if (outstanding < 0)
+		outstanding += nvmeq->q_depth;
+	period = div_u64((u64)outstanding * nvmeq->adaptive.irq_ns *
+			 NVME_ADAPTIVE_DRAIN_PCT, 100);
+	if (period < max(NVME_ADAPTIVE_MIN_PERIOD_NS, hrtimer_resolution))
+		return 0;
+	return min_t(u64, period, NVME_ADAPTIVE_MAX_PERIOD_NS);
+}
+
+static int nvme_adaptive_poll(struct irq_poll_timer *ipt, int budget,
+			      bool *done)
+{
+	struct nvme_queue *nvmeq =
+		container_of(ipt, struct nvme_queue, adaptive.ipt);
+	struct nvme_adaptive *ad = &nvmeq->adaptive;
+	DEFINE_IO_COMP_BATCH(iob);
+	unsigned int found;
+
+	/* when disabled, stay under budget so this pass hands back */
+	if (!READ_ONCE(nvmeq->dev->adaptive_irq_poll))
+		budget--;
+
+	/* a timeout may be draining the queue; try again next period */
+	if (!spin_trylock(&nvmeq->cq_poll_lock))
+		return 0;
+
+	found = nvme_poll_cq_bounded(nvmeq, &iob, budget);
+	spin_unlock(&nvmeq->cq_poll_lock);
+
+	nvme_pci_complete_batch(&iob);
+	nvme_adaptive_account(ad, found);
+	ad->empty_polls = found ? 0 : ad->empty_polls + 1;
+
+	/* stop once the queue would drain before the next poll, or stalls */
+	*done = ad->mode == NVME_ADAPTIVE_IRQ ||
+		!READ_ONCE(nvmeq->dev->adaptive_irq_poll) ||
+		!test_bit(NVMEQ_ENABLED, &nvmeq->flags) ||
+		nvme_adaptive_period(nvmeq) < ipt->period_ns ||
+		ad->empty_polls >= NVME_ADAPTIVE_MAX_EMPTY;
+	return found;
+}
+
+static irqreturn_t nvme_adaptive_irq(int irq, void *data)
+{
+	struct nvme_queue *nvmeq = data;
+	DEFINE_IO_COMP_BATCH(iob);
+	unsigned int found;
+	u32 period;
+
+	found = nvme_poll_cq(nvmeq, &iob);
+	if (!found)
+		return IRQ_NONE;
+
+	nvme_pci_complete_batch(&iob);
+	if (!READ_ONCE(nvmeq->dev->adaptive_irq_poll))
+		return IRQ_HANDLED;
+
+	nvme_adaptive_account(&nvmeq->adaptive, found);
+	if (nvmeq->adaptive.mode == NVME_ADAPTIVE_IRQ ||
+	    !test_bit(NVMEQ_ENABLED, &nvmeq->flags))
+		return IRQ_HANDLED;
+
+	period = nvme_adaptive_period(nvmeq);
+	if (!period)
+		return IRQ_HANDLED;
+
+	/* time a trial from its first handoff, not from the interrupts before */
+	if (nvmeq->adaptive.mode == NVME_ADAPTIVE_TRIAL &&
+	    !nvmeq->adaptive.trial_started) {
+		nvmeq->adaptive.trial_started = true;
+		nvmeq->adaptive.sample_start = ktime_get_ns();
+		nvmeq->adaptive.sample_cqes = 0;
+	}
+
+	nvmeq->adaptive.empty_polls = 0;
+	irq_poll_timer_start(&nvmeq->adaptive.ipt, period);
+	return IRQ_HANDLED;
+}
+
+/* Each I/O queue needs its own MSI-X vector. */
+static bool nvme_adaptive_supported(struct nvme_dev *dev)
+{
+	return !use_threaded_interrupts && to_pci_dev(dev->dev)->msix_enabled &&
+		dev->num_vecs > 1;
 }
 
 static irqreturn_t nvme_irq_check(int irq, void *data)
@@ -2288,8 +2522,11 @@ static void nvme_suspend_queue(struct nvme_dev *dev, unsigned int qid)
 	nvmeq->dev->online_queues--;
 	if (!nvmeq->qid && nvmeq->dev->ctrl.admin_q)
 		nvme_quiesce_admin_queue(&nvmeq->dev->ctrl);
-	if (!test_and_clear_bit(NVMEQ_POLLED, &nvmeq->flags))
+	if (!test_and_clear_bit(NVMEQ_POLLED, &nvmeq->flags)) {
+		if (test_and_clear_bit(NVMEQ_ADAPTIVE, &nvmeq->flags))
+			irq_poll_timer_stop(&nvmeq->adaptive.ipt);
 		pci_free_irq(to_pci_dev(dev->dev), nvmeq->cq_vector, nvmeq);
+	}
 }
 
 static void nvme_suspend_io_queues(struct nvme_dev *dev)
@@ -2408,14 +2645,31 @@ static int queue_request_irq(struct nvme_queue *nvmeq)
 {
 	struct pci_dev *pdev = to_pci_dev(nvmeq->dev->dev);
 	int nr = nvmeq->dev->ctrl.instance;
+	int irq, ret;
 
 	if (use_threaded_interrupts) {
 		return pci_request_irq(pdev, nvmeq->cq_vector, nvme_irq_check,
 				nvme_irq, nvmeq, "nvme%dq%d", nr, nvmeq->qid);
-	} else {
+	}
+
+	if (!nvmeq->qid || !nvme_adaptive_supported(nvmeq->dev)) {
 		return pci_request_irq(pdev, nvmeq->cq_vector, nvme_irq,
 				NULL, nvmeq, "nvme%dq%d", nr, nvmeq->qid);
 	}
+
+	irq = pci_irq_vector(pdev, nvmeq->cq_vector);
+	if (irq < 0)
+		return irq;
+
+	irq_poll_timer_init(&nvmeq->adaptive.ipt, irq, NVME_ADAPTIVE_BUDGET,
+			    nvme_adaptive_poll);
+	nvme_adaptive_reset(&nvmeq->adaptive);
+
+	ret = pci_request_irq(pdev, nvmeq->cq_vector, nvme_adaptive_irq,
+			NULL, nvmeq, "nvme%dq%d", nr, nvmeq->qid);
+	if (!ret)
+		set_bit(NVMEQ_ADAPTIVE, &nvmeq->flags);
+	return ret;
 }
 
 static void nvme_init_queue(struct nvme_queue *nvmeq, u16 qid)
@@ -3047,6 +3301,33 @@ static ssize_t hmb_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(hmb);
 
+static ssize_t adaptive_irq_poll_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct nvme_dev *ndev = to_nvme_dev(dev_get_drvdata(dev));
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(ndev->adaptive_irq_poll));
+}
+
+static ssize_t adaptive_irq_poll_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct nvme_dev *ndev = to_nvme_dev(dev_get_drvdata(dev));
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+	if (enable && !nvme_adaptive_supported(ndev))
+		return -EOPNOTSUPP;
+
+	/* polling queues hand back to interrupts on their next poll */
+	WRITE_ONCE(ndev->adaptive_irq_poll, enable);
+	return count;
+}
+static DEVICE_ATTR_RW(adaptive_irq_poll);
+
 static umode_t nvme_pci_attrs_are_visible(struct kobject *kobj,
 		struct attribute *a, int n)
 {
@@ -3071,6 +3352,7 @@ static struct attribute *nvme_pci_attrs[] = {
 	&dev_attr_cmbloc.attr,
 	&dev_attr_cmbsz.attr,
 	&dev_attr_hmb.attr,
+	&dev_attr_adaptive_irq_poll.attr,
 	NULL,
 };
 
