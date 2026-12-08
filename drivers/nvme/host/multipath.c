@@ -930,8 +930,12 @@ static int nvme_parse_ana_log(struct nvme_ctrl *ctrl, void *data,
 static void nvme_update_ns_ana_state(struct nvme_ana_group_desc *desc,
 		struct nvme_ns *ns)
 {
+	enum nvme_ana_state old_state = ns->ana_state;
+
 	ns->ana_grpid = le32_to_cpu(desc->grpid);
 	ns->ana_state = desc->state;
+	if (old_state && old_state != ns->ana_state)
+		trace_nvme_ana_state(ns, old_state, ns->ana_state);
 	clear_bit(NVME_NS_ANA_PENDING, &ns->flags);
 	/*
 	 * nvme_mpath_set_live() will trigger I/O to the multipath path device
