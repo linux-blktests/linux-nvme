@@ -138,6 +138,45 @@ TRACE_EVENT(nvme_async_event,
 
 #undef aer_name
 
+#define ctrl_state_name(state) { state, #state }
+
+TRACE_EVENT(nvme_ctrl_state,
+	TP_PROTO(struct nvme_ctrl *ctrl, enum nvme_ctrl_state old_state,
+		 enum nvme_ctrl_state new_state),
+	TP_ARGS(ctrl, old_state, new_state),
+	TP_STRUCT__entry(
+		__field(int, ctrl_id)
+		__field(enum nvme_ctrl_state, old_state)
+		__field(enum nvme_ctrl_state, new_state)
+	),
+	TP_fast_assign(
+		__entry->ctrl_id = ctrl->instance;
+		__entry->old_state = old_state;
+		__entry->new_state = new_state;
+	),
+	TP_printk("nvme%d: %s -> %s",
+		__entry->ctrl_id,
+		__print_symbolic(__entry->old_state,
+				 ctrl_state_name(NVME_CTRL_NEW),
+				 ctrl_state_name(NVME_CTRL_LIVE),
+				 ctrl_state_name(NVME_CTRL_RESETTING),
+				 ctrl_state_name(NVME_CTRL_CONNECTING),
+				 ctrl_state_name(NVME_CTRL_DELETING),
+				 ctrl_state_name(NVME_CTRL_DELETING_NOIO),
+				 ctrl_state_name(NVME_CTRL_DEAD)),
+		__print_symbolic(__entry->new_state,
+				 ctrl_state_name(NVME_CTRL_NEW),
+				 ctrl_state_name(NVME_CTRL_LIVE),
+				 ctrl_state_name(NVME_CTRL_RESETTING),
+				 ctrl_state_name(NVME_CTRL_CONNECTING),
+				 ctrl_state_name(NVME_CTRL_DELETING),
+				 ctrl_state_name(NVME_CTRL_DELETING_NOIO),
+				 ctrl_state_name(NVME_CTRL_DEAD))
+	)
+);
+
+#undef ctrl_state_name
+
 TRACE_EVENT(nvme_sq,
 	TP_PROTO(struct request *req, __le16 sq_head, int sq_tail),
 	TP_ARGS(req, sq_head, sq_tail),
