@@ -138,6 +138,120 @@ TRACE_EVENT(nvme_async_event,
 
 #undef aer_name
 
+#define ctrl_state_name(state) { state, #state }
+
+TRACE_EVENT(nvme_ctrl_state,
+	TP_PROTO(struct nvme_ctrl *ctrl, enum nvme_ctrl_state old_state,
+		 enum nvme_ctrl_state new_state),
+	TP_ARGS(ctrl, old_state, new_state),
+	TP_STRUCT__entry(
+		__field(int, ctrl_id)
+		__field(enum nvme_ctrl_state, old_state)
+		__field(enum nvme_ctrl_state, new_state)
+	),
+	TP_fast_assign(
+		__entry->ctrl_id = ctrl->instance;
+		__entry->old_state = old_state;
+		__entry->new_state = new_state;
+	),
+	TP_printk("nvme%d: %s -> %s",
+		__entry->ctrl_id,
+		__print_symbolic(__entry->old_state,
+				 ctrl_state_name(NVME_CTRL_NEW),
+				 ctrl_state_name(NVME_CTRL_LIVE),
+				 ctrl_state_name(NVME_CTRL_RESETTING),
+				 ctrl_state_name(NVME_CTRL_CONNECTING),
+				 ctrl_state_name(NVME_CTRL_DELETING),
+				 ctrl_state_name(NVME_CTRL_DELETING_NOIO),
+				 ctrl_state_name(NVME_CTRL_DEAD)),
+		__print_symbolic(__entry->new_state,
+				 ctrl_state_name(NVME_CTRL_NEW),
+				 ctrl_state_name(NVME_CTRL_LIVE),
+				 ctrl_state_name(NVME_CTRL_RESETTING),
+				 ctrl_state_name(NVME_CTRL_CONNECTING),
+				 ctrl_state_name(NVME_CTRL_DELETING),
+				 ctrl_state_name(NVME_CTRL_DELETING_NOIO),
+				 ctrl_state_name(NVME_CTRL_DEAD))
+	)
+);
+
+#undef ctrl_state_name
+
+TRACE_EVENT(nvme_failover,
+	TP_PROTO(struct request *req),
+	TP_ARGS(req),
+	TP_STRUCT__entry(
+		__array(char, disk, DISK_NAME_LEN)
+		__field(int, ctrl_id)
+		__field(int, qid)
+		__field(u32, nsid)
+		__field(u16, cid)
+		__field(u8, opcode)
+		__field(u8, flags)
+		__field(u8, retries)
+		__field(u16, status)
+	),
+	TP_fast_assign(
+		struct nvme_ctrl *ctrl = nvme_req(req)->ctrl;
+
+		__entry->ctrl_id = ctrl->instance;
+		__entry->qid = nvme_req_qid(req);
+		__entry->nsid = le32_to_cpu(nvme_req(req)->cmd->common.nsid);
+		__entry->cid = nvme_req(req)->cmd->common.command_id;
+		__entry->opcode = nvme_req(req)->cmd->common.opcode;
+		__entry->flags = nvme_req(req)->flags;
+		__entry->retries = nvme_req(req)->retries;
+		__entry->status = nvme_req(req)->status;
+		__assign_disk_name(__entry->disk, req->q->disk);
+	),
+	TP_printk("nvme%d: %sqid=%d, cmdid=%u, nsid=%u, cmd=%s, retries=%u, flags=0x%x, status=%#x",
+		__entry->ctrl_id, __print_disk_name(__entry->disk),
+		__entry->qid, __entry->cid, __entry->nsid,
+		show_opcode_name(__entry->qid, __entry->opcode, 0),
+		__entry->retries, __entry->flags, __entry->status)
+);
+
+#define ana_state_name(state) { state, #state }
+
+TRACE_EVENT(nvme_ana_state,
+	TP_PROTO(struct nvme_ns *ns, enum nvme_ana_state old_state,
+		 enum nvme_ana_state new_state),
+	TP_ARGS(ns, old_state, new_state),
+	TP_STRUCT__entry(
+		__array(char, disk, DISK_NAME_LEN)
+		__field(int, ctrl_id)
+		__field(u32, nsid)
+		__field(u32, grpid)
+		__field(enum nvme_ana_state, old_state)
+		__field(enum nvme_ana_state, new_state)
+	),
+	TP_fast_assign(
+		__entry->ctrl_id = ns->ctrl->instance;
+		__entry->nsid = ns->head->ns_id;
+		__entry->grpid = ns->ana_grpid;
+		__entry->old_state = old_state;
+		__entry->new_state = new_state;
+		__assign_disk_name(__entry->disk, ns->disk);
+	),
+	TP_printk("nvme%d: %snsid=%u, grpid=%u, %s -> %s",
+		__entry->ctrl_id, __print_disk_name(__entry->disk),
+		__entry->nsid, __entry->grpid,
+		__print_symbolic(__entry->old_state,
+				 ana_state_name(NVME_ANA_OPTIMIZED),
+				 ana_state_name(NVME_ANA_NONOPTIMIZED),
+				 ana_state_name(NVME_ANA_INACCESSIBLE),
+				 ana_state_name(NVME_ANA_PERSISTENT_LOSS),
+				 ana_state_name(NVME_ANA_CHANGE)),
+		__print_symbolic(__entry->new_state,
+				 ana_state_name(NVME_ANA_OPTIMIZED),
+				 ana_state_name(NVME_ANA_NONOPTIMIZED),
+				 ana_state_name(NVME_ANA_INACCESSIBLE),
+				 ana_state_name(NVME_ANA_PERSISTENT_LOSS),
+				 ana_state_name(NVME_ANA_CHANGE)))
+);
+
+#undef ana_state_name
+
 TRACE_EVENT(nvme_sq,
 	TP_PROTO(struct request *req, __le16 sq_head, int sq_tail),
 	TP_ARGS(req, sq_head, sq_tail),
