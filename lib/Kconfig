@@ -446,9 +446,7 @@ config CLZ_TAB
 	bool
 
 config IRQ_POLL
-	bool "IRQ polling library"
-	help
-	  Helper library to poll interrupt mitigation using polling.
+	bool
 
 config MPILIB
 	tristate
