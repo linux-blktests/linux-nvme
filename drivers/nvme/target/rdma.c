@@ -95,6 +95,7 @@ struct nvmet_rdma_queue {
 	struct nvmet_rdma_srq   *nsrq;
 	spinlock_t		state_lock;
 	enum nvmet_rdma_queue_state state;
+	bool			established;
 	struct nvmet_cq		nvme_cq;
 	struct nvmet_sq		nvme_sq;
 
@@ -1691,6 +1692,7 @@ static void nvmet_rdma_queue_established(struct nvmet_rdma_queue *queue)
 		goto out_unlock;
 	}
 	queue->state = NVMET_RDMA_Q_LIVE;
+	queue->established = true;
 
 	while (!list_empty(&queue->rsp_wait_list)) {
 		struct nvmet_rdma_rsp *cmd;
@@ -1710,7 +1712,7 @@ out_unlock:
 
 static void __nvmet_rdma_queue_disconnect(struct nvmet_rdma_queue *queue)
 {
-	bool disconnect = false, live = false;
+	bool disconnect = false, established = false;
 	unsigned long flags;
 
 	pr_debug("cm_id= %p queue->state= %d\n", queue->cm_id, queue->state);
@@ -1729,7 +1731,7 @@ static void __nvmet_rdma_queue_disconnect(struct nvmet_rdma_queue *queue)
 		}
 		fallthrough;
 	case NVMET_RDMA_Q_LIVE:
-		live = queue->state == NVMET_RDMA_Q_LIVE;
+		established = queue->established;
 		queue->state = NVMET_RDMA_Q_DISCONNECTING;
 		disconnect = true;
 		break;
@@ -1748,7 +1750,7 @@ static void __nvmet_rdma_queue_disconnect(struct nvmet_rdma_queue *queue)
 		 * release work: ib_drain_qp() moves the queue pair to the error
 		 * state, which ends the connection.
 		 */
-		if (live)
+		if (established)
 			rdma_disconnect(queue->cm_id);
 		queue_work(nvmet_wq, &queue->release_work);
 	}
