@@ -138,6 +138,18 @@ Description:
 		visible when the controller supports HMB (hmpre != 0).
 		PCI transport only.
 
+What:		/sys/class/nvme/nvmeX/adaptive_irq_poll
+Date:		December 2026
+KernelVersion:	7.5
+Contact:	linux-nvme@lists.infradead.org
+Description:
+		Shows or sets (0 or 1) whether I/O queues may switch from
+		interrupts to timer driven polling when that completes I/O
+		faster. The poll period follows each queue's completion
+		rate and outstanding commands. Defaults to 0. Writing 1
+		fails with EOPNOTSUPP unless each I/O queue has its own
+		MSI-X vector. PCI transport only.
+
 What:		/sys/class/nvme/nvmeX/state
 Date:		November 2016
 KernelVersion:	4.11

@@ -185,6 +185,120 @@ void irq_poll_init(struct irq_poll *iop, int weight, irq_poll_fn *poll_fn)
 }
 EXPORT_SYMBOL(irq_poll_init);
 
+enum {
+	IRQ_POLL_TIMER_POLLING	= 0,
+};
+
+static enum hrtimer_restart irq_poll_timer_expire(struct hrtimer *timer)
+{
+	struct irq_poll_timer *ipt =
+		container_of(timer, struct irq_poll_timer, timer);
+
+	/*
+	 * Only the poller's exit and irq_poll_timer_stop() cancel the timer,
+	 * so a restart can never race with the next irq_poll_timer_start().
+	 */
+	irq_poll_sched(&ipt->iop);
+	hrtimer_forward_now(timer, ns_to_ktime(ipt->period_ns));
+	return HRTIMER_RESTART;
+}
+
+static int irq_poll_timer_run(struct irq_poll *iop, int budget)
+{
+	struct irq_poll_timer *ipt =
+		container_of(iop, struct irq_poll_timer, iop);
+	bool done = false;
+	int work = 0;
+
+	if (!test_bit(IRQ_POLL_TIMER_POLLING, &ipt->flags))
+		goto complete;
+
+	work = ipt->poll(ipt, budget, &done);
+	/* irq_poll still owns @iop and runs it again */
+	if (work >= budget)
+		return work;
+
+	if (done) {
+		/* the poll function's accesses must precede the handoff */
+		smp_mb__before_atomic();
+		clear_bit(IRQ_POLL_TIMER_POLLING, &ipt->flags);
+		hrtimer_cancel(&ipt->timer);
+		enable_irq(ipt->irq);
+	}
+complete:
+	/* release SCHED last so irq_poll_timer_stop() can wait on it */
+	irq_poll_complete(iop);
+	return work;
+}
+
+/**
+ * irq_poll_timer_init - Initialize a timer driven interrupt poller
+ * @ipt:       The irq_poll_timer to initialize
+ * @irq:       The interrupt that @poll_fn services
+ * @weight:    The completion budget per poll
+ * @poll_fn:   The poll function
+ *
+ * Description:
+ *     @poll_fn returns the work it did, and sets @done to switch back to
+ *     interrupts. @done is only honored when less than the budget was used.
+ *     Polling masks the whole interrupt, so it must not be shared, and its
+ *     irqchip must mask and unmask from atomic context without a bus lock.
+ **/
+void irq_poll_timer_init(struct irq_poll_timer *ipt, unsigned int irq,
+			 int weight, irq_poll_timer_fn *poll_fn)
+{
+	irq_poll_init(&ipt->iop, weight, irq_poll_timer_run);
+	hrtimer_setup(&ipt->timer, irq_poll_timer_expire, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_PINNED_HARD);
+	ipt->poll = poll_fn;
+	ipt->flags = 0;
+	ipt->irq = irq;
+}
+EXPORT_SYMBOL_GPL(irq_poll_timer_init);
+
+/**
+ * irq_poll_timer_start - Switch an interrupt to timer driven polling
+ * @ipt:       The irq_poll_timer
+ * @period_ns: Time between polls until the poll function reports done
+ *
+ * Description:
+ *     Must be called from the handler of the interrupt @ipt services. The
+ *     interrupt stays disabled until the poll function reports done.
+ *     @period_ns must not be zero. Does nothing if @ipt is already polling.
+ **/
+void irq_poll_timer_start(struct irq_poll_timer *ipt, u32 period_ns)
+{
+	if (test_and_set_bit(IRQ_POLL_TIMER_POLLING, &ipt->flags))
+		return;
+	ipt->period_ns = period_ns;
+	disable_irq_noflush(ipt->irq);
+	hrtimer_start(&ipt->timer, ns_to_ktime(ipt->period_ns),
+		      HRTIMER_MODE_REL_PINNED_HARD);
+}
+EXPORT_SYMBOL_GPL(irq_poll_timer_start);
+
+/**
+ * irq_poll_timer_stop - Return an interrupt to interrupt driven mode
+ * @ipt:      The irq_poll_timer
+ *
+ * Description:
+ *     Waits for the handler and any running poll function, and leaves the
+ *     interrupt enabled unless the caller has disabled it. The handler may
+ *     start polling again afterwards unless the caller prevents it. May sleep.
+ **/
+void irq_poll_timer_stop(struct irq_poll_timer *ipt)
+{
+	disable_irq(ipt->irq);
+	irq_poll_disable(&ipt->iop);
+	hrtimer_cancel(&ipt->timer);
+	/* a poller that used its full budget may still hold the disable */
+	if (test_and_clear_bit(IRQ_POLL_TIMER_POLLING, &ipt->flags))
+		enable_irq(ipt->irq);
+	irq_poll_enable(&ipt->iop);
+	enable_irq(ipt->irq);
+}
+EXPORT_SYMBOL_GPL(irq_poll_timer_stop);
+
 static int irq_poll_cpu_dead(unsigned int cpu)
 {
 	/*
