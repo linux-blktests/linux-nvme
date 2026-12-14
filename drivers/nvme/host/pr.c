@@ -299,7 +299,7 @@ get_num_regs:
 	}
 
 	rse_len = struct_size(rse, regctl_eds, num_regs);
-	rse = kzalloc(rse_len, GFP_KERNEL);
+	rse = kvzalloc(rse_len, GFP_KERNEL);
 	if (!rse)
 		return -ENOMEM;
 
@@ -308,7 +308,7 @@ get_num_regs:
 		goto free_rse;
 
 	if (num_regs != get_unaligned_le16(&rse->regctl)) {
-		kfree(rse);
+		kvfree(rse);
 		if (++retries >= 3)
 			return -EAGAIN;
 		goto get_num_regs;
@@ -335,7 +335,7 @@ get_num_regs:
 	}
 
 free_rse:
-	kfree(rse);
+	kvfree(rse);
 	return ret;
 }
 
