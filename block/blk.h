@@ -246,9 +246,41 @@ static inline unsigned int blk_queue_get_max_sectors(struct request *rq)
 	return q->limits.max_sectors;
 }
 
+static inline unsigned int bio_split_alignment(struct bio *bio,
+		const struct queue_limits *lim)
+{
+	if (op_is_write(bio_op(bio)) && lim->zone_write_granularity)
+		return lim->zone_write_granularity;
+	return lim->logical_block_size;
+}
+
+static inline unsigned int bvec_seg_gap(struct bio_vec *bvprv,
+					struct bio_vec *bv)
+{
+	return bv->bv_offset | (bvprv->bv_offset + bvprv->bv_len);
+}
+
+/* Integrity payloads in a single vector have one segment and no gaps */
+static inline void bip_set_single_seg(struct bio_integrity_payload *bip)
+{
+	struct bio_vec bv = mp_bvec_iter_bvec(bip->bip_vec, bip->bip_iter);
+
+	bip->bip_nr_segs = 1;
+	bip->bip_gap_bit = 0;
+	bip->bip_tail_bit = ffs(bv.bv_offset + bv.bv_len);
+}
+
 #ifdef CONFIG_BLK_DEV_INTEGRITY
 void blk_flush_integrity(void);
 void bio_integrity_free(struct bio *bio);
+unsigned int __bio_integrity_max_split_bytes(struct bio *bio);
+static inline unsigned int bio_integrity_max_split_bytes(struct bio *bio)
+{
+	if (!bio_integrity(bio))
+		return UINT_MAX;
+	return __bio_integrity_max_split_bytes(bio);
+}
+unsigned int bio_integrity_nr_segs(struct request_queue *q, struct bio *bio);
 
 /*
  * Integrity payloads can either be owned by the submitter, in which case
@@ -325,6 +357,15 @@ static inline bool bio_integrity_endio(struct bio *bio)
 }
 static inline void bio_integrity_free(struct bio *bio)
 {
+}
+static inline unsigned int bio_integrity_max_split_bytes(struct bio *bio)
+{
+	return UINT_MAX;
+}
+static inline unsigned int bio_integrity_nr_segs(struct request_queue *q,
+		struct bio *bio)
+{
+	return 0;
 }
 #endif /* CONFIG_BLK_DEV_INTEGRITY */
 
@@ -410,6 +451,7 @@ struct bio *bio_split_zone_append(struct bio *bio,
 static inline bool bio_may_need_split(struct bio *bio,
 		const struct queue_limits *lim)
 {
+	struct bio_integrity_payload *bip;
 	const struct bio_vec *bv;
 
 	if (lim->chunk_sectors)
@@ -425,7 +467,15 @@ static inline bool bio_may_need_split(struct bio *bio,
 		return true;
 	if ((bv->bv_offset | bv->bv_len) & lim->dma_alignment)
 		return true;
-	return bv->bv_len + bv->bv_offset > lim->max_fast_segment_size;
+	if (bv->bv_len + bv->bv_offset > lim->max_fast_segment_size)
+		return true;
+
+	/* integrity payload may exceed max_integrity_segments */
+	bip = bio_integrity(bio);
+	if (!bip)
+		return false;
+	bv = __bvec_iter_bvec(bip->bip_vec, bip->bip_iter);
+	return bip->bip_iter.bi_size > bv->bv_len - bip->bip_iter.bi_offset;
 }
 
 /**
@@ -450,6 +500,8 @@ static inline struct bio *__bio_split_to_limits(struct bio *bio,
 		if (bio_may_need_split(bio, lim))
 			return bio_split_rw(bio, lim, nr_segs);
 		*nr_segs = 1;
+		if (bio_integrity(bio))
+			bip_set_single_seg(bio_integrity(bio));
 		return bio;
 	case REQ_OP_ZONE_APPEND:
 		return bio_split_zone_append(bio, lim, nr_segs);

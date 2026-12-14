@@ -2747,8 +2747,7 @@ static void blk_mq_bio_to_request(struct request *rq, struct bio *bio,
 
 	rq->nr_phys_segments = nr_segs;
 	if (bio_integrity(bio))
-		rq->nr_integrity_segments = blk_rq_count_integrity_sg(rq->q,
-								      bio);
+		rq->nr_integrity_segments = bio_integrity(bio)->bip_nr_segs;
 
 	/* This can't fail, since GFP_NOIO includes __GFP_DIRECT_RECLAIM. */
 	err = blk_crypto_rq_bio_prep(rq, bio, GFP_NOIO);
@@ -3357,9 +3356,12 @@ blk_status_t blk_insert_cloned_request(struct request *rq)
 	 */
 	if (blk_integrity_rq(rq) && rq->bio) {
 		unsigned short max_int_segs = queue_max_integrity_segments(q);
+		struct bio *bio;
 
-		rq->nr_integrity_segments =
-			blk_rq_count_integrity_sg(rq->q, rq->bio);
+		rq->nr_integrity_segments = 0;
+		__rq_for_each_bio(bio, rq)
+			rq->nr_integrity_segments +=
+				bio_integrity_nr_segs(rq->q, bio);
 		if (rq->nr_integrity_segments > max_int_segs) {
 			printk(KERN_ERR "%s: over max integrity segments limit. (%u > %u)\n",
 				__func__, rq->nr_integrity_segments,

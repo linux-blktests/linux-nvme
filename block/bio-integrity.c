@@ -89,6 +89,7 @@ void bio_integrity_alloc_buf(struct bio *bio, gfp_t gfp, bool zero_buffer)
 
 	bip->bip_vcnt = 1;
 	bip->bip_iter.bi_size = len;
+	bip_set_single_seg(bip);
 }
 
 void bio_integrity_free_buf(struct bio_integrity_payload *bip)
@@ -365,6 +366,98 @@ static unsigned int bvec_from_pages(struct bio_vec *bvec, struct page **pages,
 	return nr_bvecs;
 }
 
+/* Returns true if @iv starts a new integrity segment after @ivprv */
+static bool bip_new_segment(struct request_queue *q, struct bio_vec *ivprv,
+		struct bio_vec *iv, unsigned int seg_size)
+{
+	return !biovec_phys_mergeable(q, ivprv, iv) ||
+		seg_size + iv->bv_len > queue_max_segment_size(q);
+}
+
+/*
+ * Count the integrity segments of @bip, stopping once @max_segs is exceeded,
+ * and cache the gaps between them.
+ * @bytes returns the payload length covered by the first @max_segs segments.
+ */
+static unsigned int bip_count_segs(struct request_queue *q,
+		struct bio_integrity_payload *bip, unsigned int max_segs,
+		unsigned int *bytes)
+{
+	unsigned int segs = 0, seg_size = 0, len = 0, gaps = 0;
+	struct bio_vec iv, ivprv;
+	struct bvec_iter iter;
+
+	bip_for_each_vec(iv, bip, iter) {
+		if (segs && !bip_new_segment(q, &ivprv, &iv, seg_size)) {
+			seg_size += iv.bv_len;
+		} else {
+			if (++segs > max_segs)
+				break;
+			if (segs > 1)
+				gaps |= bvec_seg_gap(&ivprv, &iv);
+			seg_size = iv.bv_len;
+		}
+		len += iv.bv_len;
+		ivprv = iv;
+	}
+	bip->bip_gap_bit = ffs(gaps);
+	bip->bip_tail_bit = segs ? ffs(ivprv.bv_offset + ivprv.bv_len) : 0;
+	if (bytes)
+		*bytes = len;
+	return segs;
+}
+
+/* Count and cache the integrity segments of @bio against the limits of @q */
+unsigned int bio_integrity_nr_segs(struct request_queue *q, struct bio *bio)
+{
+	struct bio_integrity_payload *bip = bio_integrity(bio);
+
+	bip->bip_nr_segs = bip_count_segs(q, bip, UINT_MAX, NULL);
+	return bip->bip_nr_segs;
+}
+
+/*
+ * Largest data length of @bio whose integrity payload fits in the queue's
+ * integrity segment limit.
+ */
+unsigned int __bio_integrity_max_split_bytes(struct bio *bio)
+{
+	struct bio_integrity_payload *bip = bio_integrity(bio);
+	struct request_queue *q = bdev_get_queue(bio->bi_bdev);
+	unsigned int max_segs = queue_max_integrity_segments(q) ?: UINT_MAX;
+	struct blk_integrity *bi = &q->limits.integrity;
+	unsigned int segs, bytes;
+
+	segs = bip_count_segs(q, bip, max_segs, &bytes);
+	bip->bip_nr_segs = segs;
+	if (segs <= max_segs)
+		return UINT_MAX;
+	return (bytes / bi->metadata_size) << bi->interval_exp;
+}
+
+/*
+ * Bio splitting can keep the integrity payload within the segment limit if
+ * every vector boundary falls between the metadata of two split units.
+ */
+static bool bio_integrity_splittable(struct request_queue *q, struct bio *bio,
+		struct bio_vec *bv, unsigned int nr_bvecs)
+{
+	unsigned int unit = bio_integrity_bytes(&q->limits.integrity,
+			bio_split_alignment(bio, &q->limits) >> SECTOR_SHIFT);
+	unsigned int i, offset = 0;
+
+	if (blk_op_is_passthrough(bio->bi_opf) ||
+	    !queue_max_integrity_segments(q))
+		return false;
+
+	for (i = 0; i < nr_bvecs - 1; i++) {
+		offset += bv[i].bv_len;
+		if (offset % unit)
+			return false;
+	}
+	return true;
+}
+
 int bio_integrity_map_user(struct bio *bio, struct iov_iter *iter)
 {
 	struct request_queue *q = bdev_get_queue(bio->bi_bdev);
@@ -378,8 +471,6 @@ int bio_integrity_map_user(struct bio *bio, struct iov_iter *iter)
 
 	if (bio_integrity(bio))
 		return -EINVAL;
-	if (bytes >> SECTOR_SHIFT > queue_max_hw_sectors(q))
-		return -E2BIG;
 
 	nr_vecs = iov_iter_npages(iter, BIO_MAX_VECS + 1);
 	if (nr_vecs > BIO_MAX_VECS)
@@ -429,7 +520,8 @@ int bio_integrity_map_user(struct bio *bio, struct iov_iter *iter)
 				   &is_p2p);
 	if (pages != stack_pages)
 		kvfree(pages);
-	if (nr_bvecs > queue_max_integrity_segments(q))
+	if (nr_bvecs > queue_max_integrity_segments(q) &&
+	    !bio_integrity_splittable(q, bio, bvec, nr_bvecs))
 		copy = true;
 	if (is_p2p)
 		bio->bi_opf |= REQ_NOMERGE;
@@ -465,6 +557,25 @@ static void bio_uio_meta_to_bip(struct bio *bio, struct uio_meta *meta)
 		bip->bip_flags |= BIP_CHECK_REFTAG;
 
 	bip->app_tag = meta->app_tag;
+}
+
+/*
+ * Largest data length whose metadata fits in what bio_integrity_map_user()
+ * can map from the current position of @meta.
+ */
+unsigned int bio_integrity_max_map_bytes(struct block_device *bdev,
+		struct uio_meta *meta)
+{
+	struct blk_integrity *bi = blk_get_integrity(bdev->bd_disk);
+	size_t bytes;
+
+	if (!bi || !bi->metadata_size || !iter_is_ubuf(&meta->iter))
+		return BIO_MAX_SIZE;
+
+	bytes = BIO_MAX_VECS * PAGE_SIZE -
+		offset_in_page(meta->iter.ubuf + meta->iter.iov_offset);
+	return min_t(u64, (u64)(bytes / bi->metadata_size) << bi->interval_exp,
+		     BIO_MAX_SIZE);
 }
 
 int bio_integrity_map_iter(struct bio *bio, struct uio_meta *meta)
@@ -533,6 +644,8 @@ void bio_integrity_trim(struct bio *bio)
 	struct blk_integrity *bi = blk_get_integrity(bio->bi_bdev->bd_disk);
 
 	bip->bip_iter.bi_size = bio_integrity_bytes(bi, bio_sectors(bio));
+	bip->bip_nr_segs = bip_count_segs(bdev_get_queue(bio->bi_bdev), bip,
+					  UINT_MAX, NULL);
 }
 EXPORT_SYMBOL(bio_integrity_trim);
 

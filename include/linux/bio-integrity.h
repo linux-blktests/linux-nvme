@@ -27,6 +27,9 @@ struct bio_integrity_payload {
 	unsigned short		bip_max_vcnt;	/* integrity bio_vec slots */
 	unsigned short		bip_flags;	/* control flags */
 	u16			app_tag;	/* application tag value */
+	unsigned short		bip_nr_segs;	/* cached segment count or 0 */
+	u8			bip_gap_bit;	/* lowest bit of segment gaps */
+	u8			bip_tail_bit;	/* lowest bit of the end offset */
 
 	struct bio_vec		*bip_vec;
 };
@@ -80,6 +83,8 @@ int bio_integrity_add_page(struct bio *bio, struct page *page, unsigned int len,
 		unsigned int offset);
 int bio_integrity_map_user(struct bio *bio, struct iov_iter *iter);
 int bio_integrity_map_iter(struct bio *bio, struct uio_meta *meta);
+unsigned int bio_integrity_max_map_bytes(struct block_device *bdev,
+		struct uio_meta *meta);
 void bio_integrity_unmap_user(struct bio *bio);
 void bio_integrity_prep(struct bio *bio, unsigned int action);
 void bio_integrity_advance(struct bio *bio, unsigned int bytes_done);
@@ -101,6 +106,12 @@ static inline int bio_integrity_map_user(struct bio *bio, struct iov_iter *iter)
 static inline int bio_integrity_map_iter(struct bio *bio, struct uio_meta *meta)
 {
 	return -EINVAL;
+}
+
+static inline unsigned int bio_integrity_max_map_bytes(struct block_device *bdev,
+		struct uio_meta *meta)
+{
+	return BIO_MAX_SIZE;
 }
 
 static inline void bio_integrity_unmap_user(struct bio *bio)

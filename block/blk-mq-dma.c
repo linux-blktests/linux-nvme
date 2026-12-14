@@ -12,6 +12,9 @@ static bool __blk_map_iter_next(struct blk_map_iter *iter)
 		return true;
 	if (!iter->bio || !iter->bio->bi_next)
 		return false;
+	/* passthrough attaches the whole integrity payload to the first bio */
+	if (iter->is_integrity && !bio_integrity(iter->bio->bi_next))
+		return false;
 
 	iter->bio = iter->bio->bi_next;
 	if (iter->is_integrity) {
@@ -71,10 +74,10 @@ static bool blk_map_iter_next(struct request *req, struct blk_map_iter *iter,
  * Note that there is no point in using the slightly more complicated IOVA based
  * path for single segment mappings.
  */
-static inline bool blk_can_dma_map_iova(struct request *req,
+static inline bool blk_can_dma_map_iova(unsigned long gap_mask,
 		struct device *dma_dev)
 {
-	return !(req_phys_gap_mask(req) & dma_get_merge_boundary(dma_dev));
+	return !(gap_mask & dma_get_merge_boundary(dma_dev));
 }
 
 static bool blk_dma_map_bus(struct blk_dma_iter *iter, struct phys_vec *vec)
@@ -163,7 +166,7 @@ static inline void blk_rq_map_iter_init(struct request *rq,
 
 static bool blk_dma_map_iter_start(struct request *req, struct device *dma_dev,
 		struct dma_iova_state *state, struct blk_dma_iter *iter,
-		unsigned int total_len)
+		unsigned int total_len, unsigned long gap_mask)
 {
 	struct phys_vec vec;
 
@@ -196,7 +199,7 @@ static bool blk_dma_map_iter_start(struct request *req, struct device *dma_dev,
 		return false;
 	}
 
-	if (blk_can_dma_map_iova(req, dma_dev) &&
+	if (blk_can_dma_map_iova(gap_mask, dma_dev) &&
 	    dma_iova_try_alloc(dma_dev, state, vec.paddr, total_len))
 		return blk_rq_dma_map_iova(req, dma_dev, state, iter, &vec);
 	memset(state, 0, sizeof(*state));
@@ -230,7 +233,8 @@ bool blk_rq_dma_map_iter_start(struct request *req, struct device *dma_dev,
 {
 	blk_rq_map_iter_init(req, &iter->iter);
 	return blk_dma_map_iter_start(req, dma_dev, state, iter,
-				      blk_rq_payload_bytes(req));
+				      blk_rq_payload_bytes(req),
+				      req_phys_gap_mask(req));
 }
 EXPORT_SYMBOL_GPL(blk_rq_dma_map_iter_start);
 
@@ -317,6 +321,38 @@ int __blk_rq_map_sg(struct request *rq, struct scatterlist *sglist,
 EXPORT_SYMBOL(__blk_rq_map_sg);
 
 #ifdef CONFIG_BLK_DEV_INTEGRITY
+/*
+ * Gap mask of the integrity payload from the gaps cached within each bio's
+ * payload and the boundaries between them.
+ */
+static unsigned long blk_rq_integrity_gap_mask(struct request *req)
+{
+	struct bio_integrity_payload *prev = NULL;
+	unsigned int gap_bit = 0;
+	struct bio *bio;
+
+	__rq_for_each_bio(bio, req) {
+		struct bio_integrity_payload *bip = bio_integrity(bio);
+		struct bio_vec bv;
+
+		if (!bip)
+			break;
+		/* gaps are only cached along with the segment count */
+		if (WARN_ON_ONCE(!bip->bip_nr_segs))
+			return ~0UL;
+		gap_bit = min_not_zero(gap_bit, (unsigned int)bip->bip_gap_bit);
+		if (prev) {
+			bv = mp_bvec_iter_bvec(bip->bip_vec, bip->bip_iter);
+			gap_bit = min_not_zero(gap_bit,
+					(unsigned int)prev->bip_tail_bit);
+			gap_bit = min_not_zero(gap_bit,
+					(unsigned int)ffs(bv.bv_offset));
+		}
+		prev = bip;
+	}
+	return ~(((1UL << gap_bit) >> 1) - 1);
+}
+
 /**
  * blk_rq_integrity_dma_map_iter_start - map the first integrity DMA segment
  * 					 for a request
@@ -354,7 +390,8 @@ bool blk_rq_integrity_dma_map_iter_start(struct request *req,
 		.bvecs = bio_integrity(bio)->bip_vec,
 		.is_integrity = true,
 	};
-	return blk_dma_map_iter_start(req, dma_dev, state, iter, len);
+	return blk_dma_map_iter_start(req, dma_dev, state, iter, len,
+				      blk_rq_integrity_gap_mask(req));
 }
 EXPORT_SYMBOL_GPL(blk_rq_integrity_dma_map_iter_start);
 
@@ -397,8 +434,7 @@ EXPORT_SYMBOL_GPL(blk_rq_integrity_dma_map_iter_next);
  *
  * Description: Map the integrity vectors in request into a
  * scatterlist.  The scatterlist must be big enough to hold all
- * elements.  I.e. sized using blk_rq_count_integrity_sg() or
- * rq->nr_integrity_segments.
+ * elements.  I.e. sized using rq->nr_integrity_segments.
  */
 int blk_rq_map_integrity_sg(struct request *rq, struct scatterlist *sglist)
 {
